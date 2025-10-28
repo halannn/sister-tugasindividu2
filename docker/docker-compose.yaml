@@ -12,6 +12,7 @@ services:
       NODE_PORT: 8001
       PEERS: "node2:8002,node3:8003"
       REDIS_URL: "redis://redis:6379/0"
+      LOG_LEVEL: "DEBUG"
     ports: ["8001:8001"]
     depends_on: [redis]
 
@@ -24,6 +25,7 @@ services:
       NODE_PORT: 8002
       PEERS: "node1:8001,node3:8003"
       REDIS_URL: "redis://redis:6379/0"
+      LOG_LEVEL: "DEBUG"
     ports: ["8002:8002"]
     depends_on: [redis]
 
@@ -36,5 +38,6 @@ services:
       NODE_PORT: 8003
       PEERS: "node1:8001,node2:8002"
       REDIS_URL: "redis://redis:6379/0"
+      LOG_LEVEL: "DEBUG"
     ports: ["8003:8003"]
     depends_on: [redis]

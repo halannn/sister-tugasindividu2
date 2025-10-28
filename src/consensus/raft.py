@@ -3,6 +3,8 @@ import random
 import json
 from dataclasses import dataclass, asdict
 from typing import Dict, Any, Optional, Callable
+from typing import Dict, Any, Optional, Callable
+from redis.asyncio import Redis
 
 from redis.asyncio import Redis
 
@@ -26,31 +28,28 @@ class RaftRole:
     LEADER = "leader"
 
 class RaftNode:
-    """
-    Skeleton Raft: election + heartbeat.
-    RPC message shape (via /rpc):
-      {"type": "raft", "rpc": "request_vote"|"append_entries", "data": {...}}
-    """
-    def __init__(
-        self,
-        node_id: str,
-        peers: list[str],
-        redis_url: str,
-        send_rpc: Callable[[str, str, Dict[str, Any]], "asyncio.Future"]
-    ):
+    def __init__(self, node_id: str, peers: list[str], redis_url: str,
+                 send_rpc: Callable[[str, str, Dict[str, Any]], "asyncio.Future"],
+                 logger=None):
         self.node_id = node_id
         self.peers = peers
         self.role = RaftRole.FOLLOWER
-
         self.state_p = RaftPersistentState()
         self.state_v = RaftVolatileState()
-
         self._send_rpc = send_rpc
         self._redis = Redis.from_url(redis_url, decode_responses=True)
         self._election_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._stopped = asyncio.Event()
         self._last_leader_heartbeat = asyncio.get_event_loop().time()
+        self.log = logger
+
+    async def status(self) -> Dict[str, Any]:
+        return {
+            "role": self.role,
+            "term": self.state_p.current_term,
+            "last_leader_heartbeat": self._last_leader_heartbeat,
+        }
 
     # ---------- persistence ----------
     def _key(self, k: str) -> str:
@@ -74,6 +73,7 @@ class RaftNode:
     async def start(self):
         await self.load()
         self._stopped.clear()
+        if self.log: self.log.info(f"raft start (term={self.state_p.current_term})", extra={"role": self.role})
         self._election_task = asyncio.create_task(self._election_loop())
 
     async def stop(self):
@@ -96,10 +96,14 @@ class RaftNode:
             await self._start_election()
 
     async def _start_election(self):
+        prev_term = self.state_p.current_term
         self.role = RaftRole.CANDIDATE
         self.state_p.current_term += 1
         self.state_p.voted_for = self.node_id
         await self._flush_state()
+        if self.log:
+            self.log.info(f"election started (term {prev_term}->{self.state_p.current_term})",
+                          extra={"role": self.role})
 
         votes = 1
         term = self.state_p.current_term
@@ -135,9 +139,18 @@ class RaftNode:
 
         if votes > (len(self.peers) + 1)//2:
             await self._become_leader()
+        else:
+            if self.log:
+                self.log.debug(f"election not won (votes={votes})", extra={"role": self.role})
+
 
     async def _become_leader(self):
         self.role = RaftRole.LEADER
+        if self.log: self.log.info("became LEADER", extra={"role": self.role})
+        
+        if self._election_task and not self._election_task.done():
+            self._election_task.cancel()
+
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -145,10 +158,12 @@ class RaftNode:
     async def _heartbeat_loop(self):
         interval = HEARTBEAT_MS / 1000.0
         while not self._stopped.is_set() and self.role == RaftRole.LEADER:
+            if self.log: self.log.debug("send heartbeat", extra={"role": self.role})
             await asyncio.gather(*[self._send_heartbeat(p) for p in self.peers], return_exceptions=True)
             await asyncio.sleep(interval)
 
     async def _send_heartbeat(self, peer):
+        self._last_leader_heartbeat = asyncio.get_event_loop().time()
         payload = {
             "type": "raft",
             "rpc": "append_entries",
@@ -171,6 +186,9 @@ class RaftNode:
         term = data["term"]
         candidate_id = data["candidate_id"]
 
+        if self.log:
+            self.log.debug(f"RequestVote from {candidate_id} term={term}", extra={"role": self.role})
+
         if term < self.state_p.current_term:
             return {"term": self.state_p.current_term, "vote_granted": False}
 
@@ -190,6 +208,11 @@ class RaftNode:
 
     async def on_append_entries(self, data: Dict[str, Any]) -> Dict[str, Any]:
         term = data["term"]
+        leader_id = data.get("leader_id","?")
+
+        if self.log:
+            self.log.debug(f"AppendEntries from {leader_id} term={term}", extra={"role": self.role})
+
         if term < self.state_p.current_term:
             return {"term": self.state_p.current_term, "success": False}
 
